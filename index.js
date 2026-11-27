@@ -9,6 +9,7 @@ app.use(express.json());
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
 const OWNER_PHONE = process.env.OWNER_PHONE; // Ej: 573113348774
+const GEMINI_MODEL = 'gemini-2.5-flash';
 
 function generarCodigo() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -25,29 +26,55 @@ async function enviarWhatsApp(to, text) {
   );
 }
 
-const tools = [
+// Llamada a Gemini (soporta systemInstruction, historial y function calling)
+async function llamarGemini({ systemInstruction, contents, tools = null, temperature = 0.2 }) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${process.env.GEMINI_API_KEY}`;
+
+  const body = {
+    contents,
+    generationConfig: { temperature }
+  };
+
+  if (systemInstruction) {
+    body.systemInstruction = {
+      parts: [{ text: systemInstruction }]
+    };
+  }
+
+  if (tools) {
+    body.tools = tools;
+  }
+
+  const res = await axios.post(url, body);
+  const candidate = res.data.candidates?.[0];
+  const parts = candidate?.content?.parts || [];
+  return parts;
+}
+
+const geminiTools = [
   {
-    type: 'function',
-    function: {
-      name: 'verificar_y_crear_reserva',
-      description: 'Verifica disponibilidad (30 min entre partidas y cierre 23:00) y registra en blackops_business_reservations y blackops_business_payments.',
-      parameters: {
-        type: 'object',
-        properties: {
-          nombre: { type: 'string' },
-          correo: { type: 'string' },
-          paquete: { type: 'string', enum: ['Estandar', 'Tactico', 'Elite', 'Personalizado'] },
-          duracion_minutos: { type: 'integer' },
-          jugadores: { type: 'integer' },
-          fecha: { type: 'string', description: 'YYYY-MM-DD' },
-          hora_inicio: { type: 'string', description: 'HH:MM en 24h, zona -05:00' },
-          total_cop: { type: 'integer' },
-          anticipo_cop: { type: 'integer' },
-          metodo_pago: { type: 'string' }
-        },
-        required: ['nombre', 'correo', 'paquete', 'duracion_minutos', 'jugadores', 'fecha', 'hora_inicio', 'total_cop', 'anticipo_cop', 'metodo_pago']
+    functionDeclarations: [
+      {
+        name: 'verificar_y_crear_reserva',
+        description: 'Verifica disponibilidad (30 min entre partidas y cierre 23:00) y registra en blackops_business_reservations y blackops_business_payments.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            nombre: { type: 'STRING' },
+            correo: { type: 'STRING' },
+            paquete: { type: 'STRING', enum: ['Estandar', 'Tactico', 'Elite', 'Personalizado'] },
+            duracion_minutos: { type: 'INTEGER' },
+            jugadores: { type: 'INTEGER' },
+            fecha: { type: 'STRING', description: 'YYYY-MM-DD' },
+            hora_inicio: { type: 'STRING', description: 'HH:MM en 24h, zona -05:00' },
+            total_cop: { type: 'INTEGER' },
+            anticipo_cop: { type: 'INTEGER' },
+            metodo_pago: { type: 'STRING' }
+          },
+          required: ['nombre', 'correo', 'paquete', 'duracion_minutos', 'jugadores', 'fecha', 'hora_inicio', 'total_cop', 'anticipo_cop', 'metodo_pago']
+        }
       }
-    }
+    ]
   }
 ];
 
@@ -193,22 +220,13 @@ async function manejarDueno(texto) {
     .order('stored_at', { ascending: false })
     .limit(30);
 
-  const respLLM = await axios.post(
-    'https://api.groq.com/openai/v1/chat/completions',
-    {
-      model: 'llama-3.3-70b-versatile',
-      messages: [
-        {
-          role: 'system',
-          content: `Eres Secretario, el asistente privado del dueño de Black Ops Paintball. Responde breve, claro y con datos exactos.\nReservas: ${JSON.stringify(reservas)}\nMensajes recientes: ${JSON.stringify(mensajes)}`
-        },
-        { role: 'user', content: texto }
-      ]
-    },
-    { headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` } }
-  );
+  const parts = await llamarGemini({
+    systemInstruction: `Eres Secretario, el asistente privado del dueño de Black Ops Paintball. Responde breve, claro y con datos exactos.\nReservas: ${JSON.stringify(reservas)}\nMensajes recientes: ${JSON.stringify(mensajes)}`,
+    contents: [{ role: 'user', parts: [{ text: texto }] }],
+    temperature: 0.2
+  });
 
-  return respLLM.data.choices[0].message.content;
+  return parts.map(p => p.text || '').join('').trim() || 'No pude generar respuesta.';
 }
 
 async function manejarCliente(celular, texto) {
@@ -225,37 +243,47 @@ async function manejarCliente(celular, texto) {
     .order('stored_at', { ascending: false })
     .limit(8);
 
-  const messages = [
-    { role: 'system', content: SYSTEM_PROMPT_CLIENTE },
-    ...(historial || []).reverse().map(m => ({ role: 'user', content: m.body }))
-  ];
+  const contents = (historial || []).reverse().map(m => ({
+    role: 'user',
+    parts: [{ text: m.body }]
+  }));
 
-  let res = await axios.post(
-    'https://api.groq.com/openai/v1/chat/completions',
-    { model: 'llama-3.3-70b-versatile', messages, tools, tool_choice: 'auto', temperature: 0.2 },
-    { headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` } }
-  );
+  let parts = await llamarGemini({
+    systemInstruction: SYSTEM_PROMPT_CLIENTE,
+    contents,
+    tools: geminiTools,
+    temperature: 0.2
+  });
 
-  let msg = res.data.choices[0].message;
+  const fnCallPart = parts.find(p => p.functionCall);
+  if (fnCallPart && fnCallPart.functionCall.name === 'verificar_y_crear_reserva') {
+    const args = fnCallPart.functionCall.args;
+    const resultado = await ejecutarCreacionReserva(args, celular);
 
-  if (msg.tool_calls) {
-    messages.push(msg);
-    for (const call of msg.tool_calls) {
-      if (call.function.name === 'verificar_y_crear_reserva') {
-        const args = JSON.parse(call.function.arguments);
-        const resultado = await ejecutarCreacionReserva(args, celular);
-        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(resultado) });
-      }
-    }
-    res = await axios.post(
-      'https://api.groq.com/openai/v1/chat/completions',
-      { model: 'llama-3.3-70b-versatile', messages, temperature: 0.2 },
-      { headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` } }
-    );
-    msg = res.data.choices[0].message;
+    contents.push({
+      role: 'model',
+      parts: [{ functionCall: fnCallPart.functionCall }]
+    });
+
+    contents.push({
+      role: 'user',
+      parts: [{
+        functionResponse: {
+          name: 'verificar_y_crear_reserva',
+          response: resultado
+        }
+      }]
+    });
+
+    parts = await llamarGemini({
+      systemInstruction: SYSTEM_PROMPT_CLIENTE,
+      contents,
+      tools: geminiTools,
+      temperature: 0.2
+    });
   }
 
-  return msg.content;
+  return parts.map(p => p.text || '').join('').trim() || 'Escribe por WhatsApp al 311 334 8774 para ayudarte.';
 }
 
 app.get('/health', (req, res) => res.status(200).send('OK'));
@@ -293,9 +321,9 @@ app.post('/webhook', async (req, res) => {
       await enviarWhatsApp(from, resp);
     }
   } catch (err) {
-    console.error('Error webhook:', err.message);
+    console.error('Error webhook:', err.response?.data || err.message);
   }
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Secretario activo en puerto ${PORT}`));
+app.listen(PORT, () => console.log(`Secretario activo con Gemini en puerto ${PORT}`));
